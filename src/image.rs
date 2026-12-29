@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -206,6 +206,21 @@ fn stage(from: &Path, to: &Path) -> Result<String> {
     Ok(hex_digest(manifest.as_bytes()))
 }
 
+/// Opens a file that a running guest may be replacing. No component of `path`
+/// may be a symlink, so a swap cannot redirect the read to another host file.
+fn open_regular(path: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        // Non-blocking, because opening a FIFO would otherwise wait forever.
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {} without symlinks", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok(file)
+}
+
 fn stage_dir(
     from: &Path,
     to: &Path,
@@ -224,7 +239,7 @@ fn stage_dir(
             stage_dir(from, to, &relative, manifest, budget)?;
         } else if kind.is_file() {
             let mut bytes = Vec::new();
-            let file = File::open(entry.path())?;
+            let file = open_regular(&entry.path())?;
             let mode = file.metadata()?.permissions().mode() & 0o111;
             file.take(*budget + 1).read_to_end(&mut bytes)?;
             *budget = budget.checked_sub(bytes.len() as u64).with_context(|| {
@@ -281,7 +296,8 @@ mod tests {
     #[test]
     fn context_hash_covers_every_file_and_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let hash = || stage(dir.path(), tempfile::tempdir().unwrap().path());
+        let root = dir.path().canonicalize().unwrap();
+        let hash = || stage(&root, tempfile::tempdir().unwrap().path());
         fs::create_dir(dir.path().join("sub")).unwrap();
         let script = dir.path().join("sub/setup.sh");
         fs::write(&script, "echo ok").unwrap();
@@ -295,6 +311,26 @@ mod tests {
         assert_ne!(hash().unwrap(), executable);
         std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
         assert!(hash().is_err());
+    }
+
+    /// The states a guest can swap in between listing and opening an entry.
+    #[test]
+    fn swapped_entries_are_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("secret")).unwrap();
+        fs::write(root.join("secret/key"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("secret/key"), root.join("file")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), root.join("dir")).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(root.join("fifo"))
+            .status();
+        assert!(fifo.unwrap().success());
+
+        assert!(open_regular(&root.join("secret/key")).is_ok());
+        for swapped in ["file", "dir/key", "fifo", "secret"] {
+            assert!(open_regular(&root.join(swapped)).is_err(), "{swapped}");
+        }
     }
 
     #[test]
