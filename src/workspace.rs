@@ -7,6 +7,28 @@ use sha2::{Digest, Sha256};
 
 pub const GUEST_ROOT: &str = "/workspace";
 
+/// Host paths that no workspace or mount may expose.
+#[derive(Debug, Clone, Default)]
+pub struct Protected {
+    /// Must not be shared as a whole; directories below it are fine.
+    pub home: PathBuf,
+    /// Must not be shared at all, not even in part.
+    pub private: Vec<PathBuf>,
+}
+
+impl Protected {
+    /// Returns the path that sharing the canonical `shared` would expose.
+    pub fn exposed_by(&self, shared: &Path) -> Option<PathBuf> {
+        let canonical = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+        let home = canonical(&self.home);
+        if home.starts_with(shared) {
+            return Some(home);
+        }
+        let mut private = self.private.iter().map(canonical);
+        private.find(|path| path.starts_with(shared) || shared.starts_with(path))
+    }
+}
+
 /// Repository files that look like cwrap policy. They are never read, because
 /// the guest can write to the repository.
 const IGNORED_POLICY_FILES: [&str; 3] = ["cwrap.toml", ".cwrap.toml", ".cwrap"];
@@ -22,8 +44,8 @@ pub struct Workspace {
 
 impl Workspace {
     /// Uses `explicit` as the workspace root, or the Git root enclosing `cwd`,
-    /// or `cwd` itself. `protected` paths must not be reachable from the guest.
-    pub fn resolve(explicit: Option<&Path>, cwd: &Path, protected: &[PathBuf]) -> Result<Self> {
+    /// or `cwd` itself.
+    pub fn resolve(explicit: Option<&Path>, cwd: &Path, protected: &Protected) -> Result<Self> {
         let start = explicit.unwrap_or(cwd);
         let start = start
             .canonicalize()
@@ -35,15 +57,12 @@ impl Workspace {
             Some(_) => start.clone(),
             None => git_root(&start).unwrap_or(&start).to_path_buf(),
         };
-        for path in protected {
-            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if path.starts_with(&root) {
-                bail!(
-                    "refusing to use {} as a workspace: it contains {}, which must stay out of the guest",
-                    root.display(),
-                    path.display()
-                );
-            }
+        if let Some(path) = protected.exposed_by(&root) {
+            bail!(
+                "refusing to use {} as a workspace: it would expose {} to the guest",
+                root.display(),
+                path.display()
+            );
         }
         let sub = start.strip_prefix(&root).unwrap_or(Path::new(""));
         let mut workspace = Self::from_canonical(root)?;
@@ -133,10 +152,15 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&repo, &link).unwrap();
 
-        let direct = Workspace::resolve(None, &repo, &[]).unwrap();
-        let linked = Workspace::resolve(Some(&link), dir.path(), &[]).unwrap();
-        let nested = Workspace::resolve(None, &repo.join("src"), &[]).unwrap();
-        let dotted = Workspace::resolve(Some(&repo.join("src/..")), dir.path(), &[]).unwrap();
+        let direct = Workspace::resolve(None, &repo, &Protected::default()).unwrap();
+        let linked = Workspace::resolve(Some(&link), dir.path(), &Protected::default()).unwrap();
+        let nested = Workspace::resolve(None, &repo.join("src"), &Protected::default()).unwrap();
+        let dotted = Workspace::resolve(
+            Some(&repo.join("src/..")),
+            dir.path(),
+            &Protected::default(),
+        )
+        .unwrap();
 
         assert_eq!(direct, linked);
         assert_eq!(direct, dotted);
@@ -146,7 +170,8 @@ mod tests {
         // Default APFS volumes are case-insensitive.
         let upper = dir.path().join("REPO");
         if upper.exists() {
-            let cased = Workspace::resolve(Some(&upper), dir.path(), &[]).unwrap();
+            let cased =
+                Workspace::resolve(Some(&upper), dir.path(), &Protected::default()).unwrap();
             assert_eq!(direct.id, cased.id);
         }
     }
@@ -178,7 +203,15 @@ mod tests {
         let home = dir.path().join("home");
         let repo = home.join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let protected = [home.clone()];
+        let policy = home.join(".config/cwrap");
+        fs::create_dir_all(policy.join("projects")).unwrap();
+        let protected = Protected {
+            home: home.clone(),
+            private: vec![policy.clone()],
+        };
+        for inside in [&policy, &policy.join("projects"), &home.join(".config")] {
+            assert!(Workspace::resolve(Some(inside), &home, &protected).is_err());
+        }
         assert!(Workspace::resolve(Some(&home), &home, &protected).is_err());
         assert!(Workspace::resolve(Some(dir.path()), &home, &protected).is_err());
         assert!(Workspace::resolve(Some(&repo), &home, &protected).is_ok());

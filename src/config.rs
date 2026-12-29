@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::{GUEST_ROOT, Workspace, check_mount_path};
+use crate::workspace::{GUEST_ROOT, Protected, Workspace, check_mount_path};
 
 pub const GUEST_HOME: &str = "/home/agent";
 pub const OFFLINE: &str = "offline";
@@ -91,7 +91,7 @@ impl Profile {
         }
     }
 
-    fn validate(&self, name: &str, protected: &[PathBuf]) -> Result<()> {
+    fn validate(&self, name: &str, protected: &Protected) -> Result<()> {
         if name == OFFLINE && (self.network != Network::None || self.ssh || !self.env.is_empty()) {
             bail!("profile `offline` cannot enable network, ssh or env; define another profile");
         }
@@ -120,7 +120,7 @@ pub fn check_env_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_mount(mount: &Mount, protected: &[PathBuf]) -> Result<()> {
+fn check_mount(mount: &Mount, protected: &Protected) -> Result<()> {
     let source = mount
         .source
         .canonicalize()
@@ -128,15 +128,12 @@ fn check_mount(mount: &Mount, protected: &[PathBuf]) -> Result<()> {
     if !mount.source.is_absolute() {
         bail!("mount source {} must be absolute", mount.source.display());
     }
-    for path in protected {
-        let path = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if path.starts_with(&source) {
-            bail!(
-                "mount source {} would expose {}",
-                source.display(),
-                path.display()
-            );
-        }
+    if let Some(path) = protected.exposed_by(&source) {
+        bail!(
+            "mount source {} would expose {}",
+            source.display(),
+            path.display()
+        );
     }
     check_mount_path(source.to_str().context("mount source is not UTF-8")?)?;
     check_mount_path(&mount.target)?;
@@ -156,13 +153,12 @@ fn check_mount(mount: &Mount, protected: &[PathBuf]) -> Result<()> {
 pub enum ImageSource {
     Reference {
         reference: String,
+        /// Accepted at registration.
+        digest: String,
     },
-    /// `sha256` pins the reviewed content, since the guest may be able to
-    /// edit a Containerfile that lives in the workspace.
-    Containerfile {
-        path: PathBuf,
-        sha256: String,
-    },
+    /// `sha256` pins the Containerfile and every file beside it, since the
+    /// guest may be able to edit them.
+    Containerfile { path: PathBuf, sha256: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,17 +220,16 @@ pub fn check_memory(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Image reference -> digest accepted for it.
+/// Reference of an image built by cwrap -> digest of that build.
 type ImageRecords = BTreeMap<String, String>;
 
 pub struct Store {
     dir: PathBuf,
-    /// Paths that no workspace or mount may expose.
-    protected: Vec<PathBuf>,
+    protected: Protected,
 }
 
 impl Store {
-    pub fn new(dir: PathBuf, protected: Vec<PathBuf>) -> Self {
+    pub fn new(dir: PathBuf, protected: Protected) -> Self {
         Self { dir, protected }
     }
 
@@ -277,17 +272,13 @@ impl Store {
         Ok(self.images()?.remove(reference))
     }
 
-    /// Records the accepted digest, or forgets it when `digest` is `None`.
-    pub fn record_image(&self, reference: &str, digest: Option<&str>) -> Result<()> {
+    pub fn record_image(&self, reference: &str, digest: &str) -> Result<()> {
         create_private_dir(&self.dir)?;
         // Workspaces share this file, so their own locks do not cover it.
         let lock = File::create(self.dir.join("images.lock"))?;
         lock.lock()?;
         let mut images = self.images()?;
-        match digest {
-            Some(digest) => images.insert(reference.to_string(), digest.to_string()),
-            None => images.remove(reference),
-        };
+        images.insert(reference.to_string(), digest.to_string());
         write_private(
             &self.images_path(),
             toml::to_string_pretty(&images)?.as_bytes(),
@@ -366,7 +357,8 @@ mod tests {
         create_private_dir(&config).unwrap();
         let home = dir.path().join("home");
         fs::create_dir_all(home.join("tools")).unwrap();
-        (dir, Store::new(config, vec![home]))
+        let private = vec![config.clone(), home.join(".ssh")];
+        (dir, Store::new(config, Protected { home, private }))
     }
 
     fn write_global(store: &Store, text: &str) {
@@ -408,16 +400,14 @@ mod tests {
     }
 
     #[test]
-    fn image_records_can_be_replaced_and_forgotten() {
+    fn image_records_can_be_replaced() {
         let (_dir, store) = store();
-        store.record_image("a:1", Some("sha256:1")).unwrap();
-        store.record_image("a:1", Some("sha256:2")).unwrap();
+        store.record_image("a:1", "sha256:1").unwrap();
+        store.record_image("a:1", "sha256:2").unwrap();
         assert_eq!(
             store.image_digest("a:1").unwrap().as_deref(),
             Some("sha256:2")
         );
-        store.record_image("a:1", None).unwrap();
-        assert_eq!(store.image_digest("a:1").unwrap(), None);
     }
 
     #[test]
@@ -456,6 +446,7 @@ mod tests {
             (home.join("tools"), "/opt/tools", true),
             (home.clone(), "/opt/home", false),
             (dir.path().to_path_buf(), "/opt/all", false),
+            (dir.path().join("cfg"), "/opt/policy", false),
             (home.join("tools"), "/workspace/x", false),
             (home.join("tools"), "/opt/../workspace", false),
             (home.join("missing"), "/opt/tools", false),

@@ -27,6 +27,7 @@ case "$1 $2" in
   "image inspect")
     [ -e "$S/digest" ] || { echo "Error: image not found: $3" >&2; exit 1; }
     echo "[{\"configuration\":{\"descriptor\":{\"digest\":\"$(cat "$S/digest")\"}}}]" ;;
+  "build --platform") fail build ;;
   "volume create") labels "$@" > "$S/v/$last" ;;
   "volume delete") rm "$S/v/$3" ;;
   "volume list")

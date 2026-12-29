@@ -17,12 +17,12 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
 
 use cli::{Cli, Command, Format, ImageCommand, ProjectCommand, SessionArgs};
-use config::{ImageSource, Project, Store};
+use config::{Project, Store};
 use image::BuildOptions;
 use lifecycle::{GuestCommand, Manager, Session, Status, describe};
 use runtime::Runtime;
 use state::StateDir;
-use workspace::Workspace;
+use workspace::{Protected, Workspace};
 
 /// Marks a failure of cwrap itself, as opposed to the guest command.
 const EXIT_CWRAP: u8 = 125;
@@ -40,8 +40,7 @@ fn main() -> ExitCode {
 struct Paths {
     config: PathBuf,
     state: PathBuf,
-    /// Must never become visible in a guest through a mount.
-    protected: Vec<PathBuf>,
+    protected: Protected,
 }
 
 fn paths() -> Result<Paths> {
@@ -54,12 +53,10 @@ fn paths() -> Result<Paths> {
     if !config.is_absolute() || !state.is_absolute() {
         bail!("CWRAP_CONFIG_DIR and CWRAP_STATE_DIR must be absolute");
     }
-    let protected = vec![
-        home.clone(),
-        home.join(".ssh"),
-        config.clone(),
-        state.clone(),
-    ];
+    let protected = Protected {
+        private: vec![home.join(".ssh"), config.clone(), state.clone()],
+        home,
+    };
     Ok(Paths {
         config,
         state,
@@ -240,9 +237,8 @@ fn project(manager: &Manager, command: ProjectCommand) -> Result<()> {
     }
     project.cpus = cpus.or(project.cpus);
     if let Some(reference) = image {
-        image::check_reference(&reference)?;
-        manager.store.record_image(&reference, None)?;
-        project.image = Some(ImageSource::Reference { reference });
+        manager.rt.ensure_service()?;
+        project.image = Some(image::reference_source(manager.rt, reference)?);
     } else if let Some(path) = containerfile {
         project.image = Some(image::containerfile_source(&path)?);
     } else if default_image {

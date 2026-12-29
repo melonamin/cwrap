@@ -209,7 +209,7 @@ pub enum ProjectCommand {
         /// Use this image; accepts its current digest
         #[arg(long, group = "source", value_name = "REFERENCE")]
         image: Option<String>,
-        /// Build from this Containerfile; accepts its current content
+        /// Build from this Containerfile; accepts its directory as it is now
         #[arg(long, group = "source", value_name = "PATH")]
         containerfile: Option<PathBuf>,
         /// Return to the default image

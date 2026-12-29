@@ -92,14 +92,15 @@ copied.
 ```sh
 cwrap project register --profile agent --cpus 6 --memory 8G
 cwrap project register --image ghcr.io/me/tools:3
-cwrap project register --containerfile ./Containerfile && cwrap rebuild --build
+cwrap project register --containerfile image/Containerfile && cwrap rebuild --build
 cwrap project show
 ```
 
-Registration records an image digest or the hash of a Containerfile. A later
-change is refused until you register again. For a moved tag, run
+Registration records the image digest, or a hash of the Containerfile and every
+file in its directory. A later change is refused until you register again. For a moved tag, run
 `container image pull --platform linux/arm64 <image>` first. The build context
-is the directory of the Containerfile.
+is the directory of the Containerfile: at most 64 MiB, without symlinks. Keep it
+separate from the source tree, or every edit will need a new registration.
 
 A project image needs `/bin/sh`, `sleep`, `chmod` and `chown`, and should define
 a user with UID 1000 and home `/home/agent`; `ssh` fails without one. macOS maps

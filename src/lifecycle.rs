@@ -187,8 +187,7 @@ impl Manager<'_> {
         if container.label(LABEL_SPEC) != Some(plan.spec.hash()?.as_str()) {
             return Ok(Condition::PolicyMismatch);
         }
-        let reference = image::reference(self.project.as_ref(), self.workspace);
-        let accepted = self.store.image_digest(&reference)?;
+        let accepted = image::accepted_digest(self.store, self.project.as_ref(), self.workspace)?;
         if accepted.as_deref() != container.label(LABEL_IMAGE) {
             return Ok(Condition::ImageOutdated);
         }

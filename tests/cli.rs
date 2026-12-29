@@ -18,6 +18,7 @@ impl Env {
         fs::create_dir(dir.path().join("fake")).unwrap();
         let env = Self { dir, repo };
         env.set("digest", "sha256:one");
+        env.ok(&["image", "build"]);
         env
     }
 
@@ -290,14 +291,51 @@ fn unbuilt_default_image_is_never_pulled() {
 }
 
 #[test]
-fn changed_containerfile_must_be_registered_again() {
+fn registered_digest_is_fixed_at_registration_and_per_project() {
     let env = Env::new();
-    let file = env.repo.join("Containerfile");
-    fs::write(&file, "FROM scratch\n").unwrap();
-    env.ok(&["project", "register", "--containerfile", "Containerfile"]);
-    fs::write(&file, "FROM evil\n").unwrap();
+    env.ok(&["project", "register", "--image", "example.com/tools:1"]);
+    // The tag moves before the first use.
+    env.set("digest", "sha256:moved");
+    assert!(env.refused(&["start"]).contains("was accepted"));
+
+    // Another project accepting the new digest does not speak for this one.
+    let other = env.dir.path().join("home/other");
+    fs::create_dir(&other).unwrap();
+    let register = ["project", "register", "--image", "example.com/tools:1"];
+    let mut command = env.command(&register);
+    assert!(command.current_dir(&other).status().unwrap().success());
+    env.refused(&["start"]);
+    env.ok(&register);
+    env.ok(&["start"]);
+}
+
+#[test]
+fn changed_build_context_must_be_registered_again() {
+    let env = Env::new();
+    let dir = env.repo.join("image");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("Containerfile"), "FROM scratch\nCOPY setup.sh /\n").unwrap();
+    fs::write(dir.join("setup.sh"), "echo ok").unwrap();
+    env.ok(&[
+        "project",
+        "register",
+        "--containerfile",
+        "image/Containerfile",
+    ]);
+    env.ok(&["image", "build"]);
+    let builds = env.log().matches("build ").count();
+    fs::write(dir.join("setup.sh"), "echo evil").unwrap();
     assert!(env.refused(&["image", "build"]).contains("changed since"));
-    assert!(!env.log().contains("build "));
+    assert_eq!(env.log().matches("build ").count(), builds);
+}
+
+#[test]
+fn host_policy_cannot_be_a_workspace() {
+    let env = Env::new();
+    let projects = env.dir.path().join("config/projects");
+    fs::create_dir_all(&projects).unwrap();
+    let message = env.refused(&["-C", projects.to_str().unwrap(), "start"]);
+    assert!(message.contains("refusing"));
 }
 
 #[test]

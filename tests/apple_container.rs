@@ -2,8 +2,7 @@
 //!
 //! Run with `CWRAP_E2E=1 cargo test --test apple_container -- --nocapture`.
 //! Every test owns its workspace, containers and volumes, and purges them.
-//! `CWRAP_CONTAINER_BIN` selects a runtime that is not on `PATH`, and
-//! `CWRAP_E2E_REUSE_IMAGE=1` skips the image build on repeated runs.
+//! `CWRAP_CONTAINER_BIN` selects a runtime that is not on `PATH`.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -13,34 +12,34 @@ use std::sync::OnceLock;
 
 /// Shared policy with the default image built once.
 fn config() -> &'static Path {
-    static CONFIG: OnceLock<tempfile::TempDir> = OnceLock::new();
-    CONFIG
+    static CONFIG: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &CONFIG
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            let secret = dir.path().join("shared");
-            fs::create_dir(&secret).unwrap();
-            fs::write(secret.join("note"), "read me\n").unwrap();
+            let policy = dir.path().join("policy");
+            fs::create_dir(&policy).unwrap();
+            let shared = dir.path().join("shared");
+            fs::create_dir(&shared).unwrap();
+            fs::write(shared.join("note"), "read me\n").unwrap();
             fs::write(
-                dir.path().join("config.toml"),
+                policy.join("config.toml"),
                 format!(
                     "cpus = 2\nmemory = '1G'\n\
                      [profiles.extra]\nnetwork = 'none'\nenv = ['CWRAP_POLICY_VAR']\n\
                      capabilities = 'default'\nmasked_paths = ['/etc/hostname']\n\
                      [[profiles.extra.mounts]]\nsource = '{}'\ntarget = '/opt/shared'\n",
-                    secret.display()
+                    shared.display()
                 ),
             )
             .unwrap();
-            if std::env::var_os("CWRAP_E2E_REUSE_IMAGE").is_none() {
-                let out = cwrap(dir.path(), dir.path(), Path::new("/usr"))
-                    .args(["image", "build"])
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "{}", text(&out.stderr));
-            }
-            dir
+            let out = cwrap(&policy, dir.path(), Path::new("/usr"))
+                .args(["image", "build"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            (dir, policy)
         })
-        .path()
+        .1
 }
 
 fn cwrap(config: &Path, state: &Path, cwd: &Path) -> Command {
@@ -275,20 +274,38 @@ fn failures_preserve_the_container() {
     let out = env.run(&["run", "no-such-agent"]);
     assert_eq!(out.status.code(), Some(127));
 
-    let file = env.repo.join("Containerfile");
+    fs::create_dir(env.repo.join("image")).unwrap();
+    let file = env.repo.join("image/Containerfile");
+    fs::write(env.repo.join("image/marker"), "mine\n").unwrap();
     let base = "docker.io/library/alpine:3.22";
     fs::write(&file, format!("FROM {base}\nRUN exit 3\n")).unwrap();
-    env.ok(&["project", "register", "--containerfile", "Containerfile"]);
+    env.ok(&[
+        "project",
+        "register",
+        "--containerfile",
+        "image/Containerfile",
+    ]);
     let before = env.status()["container"].clone();
     assert_eq!(env.run(&["rebuild", "--build"]).status.code(), Some(125));
     assert_eq!(env.status()["container"], before);
     assert_eq!(env.sh("cat ~/state"), "kept\n");
 
     // The same registration works once the Containerfile is fixed.
-    fs::write(&file, format!("FROM {base}\nRUN echo mine > /etc/marker\n")).unwrap();
-    env.ok(&["project", "register", "--containerfile", "Containerfile"]);
+    fs::write(&file, format!("FROM {base}\nCOPY marker /etc/marker\n")).unwrap();
+    env.ok(&[
+        "project",
+        "register",
+        "--containerfile",
+        "image/Containerfile",
+    ]);
     env.ok(&["rebuild", "--build"]);
     assert_eq!(env.sh("cat /etc/marker ~/state"), "mine\nkept\n");
+
+    // A registered image is resolved and pinned at registration.
+    env.ok(&["project", "register", "--image", base]);
+    assert!(env.ok(&["project", "show"]).contains("digest = \"sha256:"));
+    env.ok(&["rebuild"]);
+    assert_eq!(env.sh("test -e /etc/marker || cat ~/state"), "kept\n");
 }
 
 #[test]

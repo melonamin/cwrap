@@ -1,7 +1,9 @@
 //! Agent image selection, building and identity.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -12,6 +14,9 @@ use crate::workspace::{Workspace, hex_digest};
 /// The `localhost/` registry keeps a missing image from resolving to a
 /// stranger's repository on Docker Hub.
 pub const DEFAULT_REFERENCE: &str = concat!("localhost/cwrap-agents:", env!("CARGO_PKG_VERSION"));
+
+/// Contexts are read into the hash, so they are meant to be small.
+const MAX_CONTEXT: u64 = 64 << 20;
 
 const PLATFORM: &str = "linux/arm64";
 
@@ -44,15 +49,27 @@ fn source(project: Option<&Project>) -> Option<&ImageSource> {
 pub fn reference(project: Option<&Project>, workspace: &Workspace) -> String {
     match source(project) {
         None => DEFAULT_REFERENCE.to_string(),
-        Some(ImageSource::Reference { reference }) => reference.clone(),
+        Some(ImageSource::Reference { reference, .. }) => reference.clone(),
         Some(ImageSource::Containerfile { .. }) => {
             format!("localhost/cwrap-project-{}:latest", workspace.id)
         }
     }
 }
 
-/// Finds the image locally, pulling registered references, and holds it to
-/// the digest recorded when it was first accepted.
+/// The digest the host accepted: at registration, or at the last build.
+pub fn accepted_digest(
+    store: &Store,
+    project: Option<&Project>,
+    workspace: &Workspace,
+) -> Result<Option<String>> {
+    match source(project) {
+        Some(ImageSource::Reference { digest, .. }) => Ok(Some(digest.clone())),
+        _ => store.image_digest(&reference(project, workspace)),
+    }
+}
+
+/// Finds the image, pulling registered references, and refuses any digest
+/// other than the accepted one.
 pub fn resolve(
     rt: &Runtime,
     store: &Store,
@@ -60,34 +77,50 @@ pub fn resolve(
     workspace: &Workspace,
 ) -> Result<Resolved> {
     let reference = reference(project, workspace);
-    let mut image = rt.image(&reference)?;
-    if image.is_none() {
-        if !matches!(source(project), Some(ImageSource::Reference { .. })) {
-            bail!("image {reference} has not been built; run `cwrap image build`");
-        }
-        // Without a platform, every architecture is unpacked.
-        rt.inherit(&strings(&[
-            "image",
-            "pull",
-            "--platform",
-            PLATFORM,
-            &reference,
-        ]))?;
-        image = rt.image(&reference)?;
-    }
-    let digest = image
-        .with_context(|| format!("image {reference} is missing after the pull"))?
-        .digest()
-        .to_string();
-    match store.image_digest(&reference)? {
-        Some(recorded) if recorded != digest => bail!(
-            "image {reference} is now {digest}, but {recorded} was accepted\n\
-             run `cwrap image build` for a built image, or `cwrap project register --image {reference}` to accept the change"
-        ),
-        Some(_) => {}
-        None => store.record_image(&reference, Some(&digest))?,
+    let registered = matches!(source(project), Some(ImageSource::Reference { .. }));
+    let Some(accepted) = accepted_digest(store, project, workspace)? else {
+        bail!("image {reference} has not been built; run `cwrap image build`");
+    };
+    let digest = if registered {
+        local_or_pulled(rt, &reference)?
+    } else {
+        rt.image(&reference)?
+            .with_context(|| format!("image {reference} is missing; run `cwrap image build`"))?
+            .digest()
+            .to_string()
+    };
+    if digest != accepted {
+        let fix = if registered {
+            format!("cwrap project register --image {reference}")
+        } else {
+            "cwrap image build".to_string()
+        };
+        bail!(
+            "image {reference} is now {digest}, but {accepted} was accepted\nrun `{fix}` to accept a new image"
+        );
     }
     Ok(Resolved { reference, digest })
+}
+
+fn local_or_pulled(rt: &Runtime, reference: &str) -> Result<String> {
+    let mut image = rt.image(reference)?;
+    if image.is_none() {
+        // Without a platform, every architecture is unpacked.
+        let pull = ["image", "pull", "--platform", PLATFORM, reference];
+        rt.inherit(&strings(&pull))?;
+        image = rt.image(reference)?;
+    }
+    Ok(image
+        .with_context(|| format!("image {reference} is missing after the pull"))?
+        .digest()
+        .to_string())
+}
+
+/// Accepts the digest that `reference` has now.
+pub fn reference_source(rt: &Runtime, reference: String) -> Result<ImageSource> {
+    check_reference(&reference)?;
+    let digest = local_or_pulled(rt, &reference)?;
+    Ok(ImageSource::Reference { reference, digest })
 }
 
 pub fn build(
@@ -98,36 +131,34 @@ pub fn build(
     options: &BuildOptions,
 ) -> Result<Resolved> {
     let staging = tempfile::tempdir()?;
-    let containerfile = staging.path().join("Containerfile");
-    let context: PathBuf = match source(project) {
-        Some(ImageSource::Reference { reference }) => {
+    // Only staged copies are built, so nothing can change after the check.
+    let context = staging.path();
+    let file_name = match source(project) {
+        Some(ImageSource::Reference { reference, .. }) => {
             bail!("this project uses the registered image {reference}, which cwrap does not build")
         }
         Some(ImageSource::Containerfile { path, sha256 }) => {
-            let bytes =
-                fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-            if hex_digest(&bytes) != *sha256 {
+            let (dir, name) = split(path)?;
+            if stage(dir, context)? != *sha256 {
                 bail!(
-                    "{} changed since it was registered; review it, then run `cwrap project register --containerfile {}`",
+                    "{} or a file beside it changed since it was registered; review it, then run `cwrap project register --containerfile {}`",
                     path.display(),
                     path.display()
                 );
             }
-            // Build the verified bytes, not whatever the path holds later.
-            fs::write(&containerfile, bytes)?;
-            path.parent().context("Containerfile has no parent")?.into()
+            name
         }
         None => {
             for (name, text) in DEFAULT_CONTEXT {
-                fs::write(staging.path().join(name), text)?;
+                fs::write(context.join(name), text)?;
             }
-            staging.path().into()
+            Path::new("Containerfile")
         }
     };
 
     let reference = reference(project, workspace);
     let mut args = strings(&["build", "--platform", PLATFORM, "--tag", &reference]);
-    args.extend(["--file".into(), utf8(&containerfile)?]);
+    args.extend(["--file".into(), utf8(&context.join(file_name))?]);
     if let Some(cpus) = options.cpus {
         args.extend(["--cpus".into(), cpus.to_string()]);
     }
@@ -138,7 +169,7 @@ pub fn build(
     if options.no_cache {
         args.push("--no-cache".into());
     }
-    args.push(utf8(&context)?);
+    args.push(utf8(context)?);
     rt.inherit(&args)?;
 
     let digest = rt
@@ -146,20 +177,77 @@ pub fn build(
         .with_context(|| format!("the build finished without producing {reference}"))?
         .digest()
         .to_string();
-    store.record_image(&reference, Some(&digest))?;
+    store.record_image(&reference, &digest)?;
     Ok(Resolved { reference, digest })
 }
 
-/// Pins the current content of a Containerfile.
+/// Pins the current content of a Containerfile and its directory.
 pub fn containerfile_source(path: &Path) -> Result<ImageSource> {
     let path = path
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", path.display()))?;
-    let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    Ok(ImageSource::Containerfile {
-        sha256: hex_digest(&bytes),
-        path,
-    })
+    let (dir, _) = split(&path)?;
+    let sha256 = stage(dir, tempfile::tempdir()?.path())?;
+    Ok(ImageSource::Containerfile { path, sha256 })
+}
+
+fn split(path: &Path) -> Result<(&Path, &Path)> {
+    let dir = path.parent().context("Containerfile has no parent")?;
+    let name = path.file_name().context("Containerfile has no name")?;
+    Ok((dir, Path::new(name)))
+}
+
+/// Copies a build context and returns a hash of what was copied: relative
+/// paths, executable bits and contents.
+fn stage(from: &Path, to: &Path) -> Result<String> {
+    let mut manifest = String::new();
+    let mut budget = MAX_CONTEXT;
+    stage_dir(from, to, Path::new(""), &mut manifest, &mut budget)?;
+    Ok(hex_digest(manifest.as_bytes()))
+}
+
+fn stage_dir(
+    from: &Path,
+    to: &Path,
+    below: &Path,
+    manifest: &mut String,
+    budget: &mut u64,
+) -> Result<()> {
+    let mut entries = fs::read_dir(from.join(below))?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let relative = below.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(to.join(&relative))?;
+            *manifest += &format!("dir {relative:?}\n");
+            stage_dir(from, to, &relative, manifest, budget)?;
+        } else if kind.is_file() {
+            let mut bytes = Vec::new();
+            let file = File::open(entry.path())?;
+            let mode = file.metadata()?.permissions().mode() & 0o111;
+            file.take(*budget + 1).read_to_end(&mut bytes)?;
+            *budget = budget.checked_sub(bytes.len() as u64).with_context(|| {
+                format!(
+                    "build context {} is larger than {} MiB; move the Containerfile to its own directory",
+                    from.display(),
+                    MAX_CONTEXT >> 20
+                )
+            })?;
+            let target = to.join(&relative);
+            fs::write(&target, &bytes)?;
+            let executable = mode != 0;
+            let staged = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&target, fs::Permissions::from_mode(staged))?;
+            *manifest += &format!("file {relative:?} {executable} {}\n", hex_digest(&bytes));
+        } else {
+            bail!(
+                "build context contains {}, which is not a regular file or directory",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn check_reference(reference: &str) -> Result<()> {
@@ -188,6 +276,25 @@ mod tests {
         for bad in ["", "--ssh", "a b", "a;b"] {
             assert!(check_reference(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn context_hash_covers_every_file_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = || stage(dir.path(), tempfile::tempdir().unwrap().path());
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let script = dir.path().join("sub/setup.sh");
+        fs::write(&script, "echo ok").unwrap();
+        let first = hash().unwrap();
+        assert_eq!(hash().unwrap(), first);
+
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = hash().unwrap();
+        assert_ne!(executable, first);
+        fs::write(&script, "echo evil").unwrap();
+        assert_ne!(hash().unwrap(), executable);
+        std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
+        assert!(hash().is_err());
     }
 
     #[test]
