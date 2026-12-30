@@ -128,6 +128,8 @@ fn doctor_accepts_the_runtime() {
 fn default_workspace_is_isolated_and_can_edit_the_repository() {
     let Some(env) = Env::new() else { return };
     fs::write(env.repo.join("from-host"), "hello\n").unwrap();
+    // Before any guest write: a fresh mount reports root as the owner.
+    assert_eq!(env.sh("git status --short"), "?? from-host\n");
     let report = env.sh(
         "cat from-host; echo guest > from-guest; id -un; ls /sys/class/net; \
          grep CapBnd /proc/self/status; git status --short; env; \

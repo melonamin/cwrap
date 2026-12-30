@@ -766,6 +766,15 @@ fn exec_args(
             "COLORTERM=truecolor",
         ]));
     }
+    // Until the workspace root changes, virtiofs reports the owner that root
+    // saw while mounting it, and git refuses a repository owned by another user.
+    for variable in [
+        "GIT_CONFIG_COUNT=1",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "GIT_CONFIG_VALUE_0=/workspace",
+    ] {
+        args.extend(strings(&["--env", variable]));
+    }
     // A bare name makes `container` read the value from the environment, so
     // it never appears in an argument list.
     for name in env {
