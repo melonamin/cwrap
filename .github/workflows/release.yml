@@ -1,0 +1,54 @@
+# A v* tag publishes a release. A manual run only builds the artifact.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      ASSET: cwrap-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Check
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-targets
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          mkdir dist
+          cp target/aarch64-apple-darwin/release/cwrap README.md LICENSE dist/
+          tar -C dist -czf "$ASSET" cwrap README.md LICENSE
+          shasum -a 256 "$ASSET" > "$ASSET.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cwrap-macos-arm64
+          path: cwrap-macos-arm64.tar.gz*
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cwrap-macos-arm64
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes cwrap-macos-arm64.tar.gz*
+        env:
+          GH_TOKEN: ${{ github.token }}
