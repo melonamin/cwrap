@@ -1,50 +1,112 @@
 # cwrap
 
-Runs coding agents in persistent Apple `container` VMs, one per repository.
-The host decides what each VM can see. By default that is the repository, a
-private home volume, and no network.
+Run Claude Code, Codex and pi in their own Linux VM on your Mac, one persistent
+VM per repository.
+
+Coding agents are most useful when they can run commands without asking, and
+that is a lot of trust to place in a process that can read your whole home
+directory. cwrap gives the agent the repository and very little else, using
+Apple's [`container`](https://github.com/apple/container) runtime.
 
 ```sh
-cwrap image build                        # once: claude, codex and pi
-cwrap run --profile agent claude         # with network access; remembered for this repo
-cwrap -- git status                      # run any command
-cwrap shell
+cd ~/code/my-project
+cwrap run --profile agent claude --dangerously-skip-permissions
 ```
 
-## Install
+- **One folder is shared.** The repository is mounted at `/workspace`. Your home
+  directory, SSH keys, agent configuration and other projects are not there.
+- **It remembers.** Logins, sessions and shell history live in a private volume
+  for each repository and survive restarts and rebuilds.
+- **Policy stays on the host.** Network, SSH, variables and mounts are chosen by
+  you. Policy files inside a repository are ignored.
+- **Offline by default.** Network access is something you ask for.
 
-Needs an Apple Silicon Mac, macOS 26 or newer, and
-[Apple container](https://github.com/apple/container/releases) 1.8.0 or newer.
+## Quick start
+
+You need an Apple Silicon Mac with macOS 26 or newer, Rust 1.89 or newer, and
+Apple `container` 1.8.0 or newer.
 
 ```sh
+brew install container
 container system start                   # offers to install the Linux kernel
+
+git clone https://github.com/melonamin/cwrap.git && cd cwrap
 cargo install --path . --locked
-cwrap doctor
-cwrap completions fish > ~/.config/fish/completions/cwrap.fish   # or zsh, bash
+
+cwrap image build                        # once: claude, codex and pi
+cwrap doctor                             # everything should say ok
 ```
 
-cwrap starts the container service when it is stopped. It never installs a
-kernel and never changes existing agent wrappers.
+Then, in any repository:
+
+```sh
+cwrap run --profile agent claude         # with network access
+cwrap run codex                          # the profile is remembered
+cwrap -- git status                      # run any command
+cwrap shell                              # look around
+```
+
+The container starts on first use. cwrap starts the `container` service when it
+is stopped, but never installs a kernel by itself.
+
+Shell completions are available for fish, zsh and bash:
+
+```sh
+cwrap completions fish > ~/.config/fish/completions/cwrap.fish
+```
+
+## What the agent can see
+
+| In the VM | What it is | `rebuild` | `reset` |
+| --- | --- | --- | --- |
+| `/workspace` | Your repository, read-write | kept | kept |
+| `/home/agent` | A private volume for this repository | kept | deleted |
+| Everything else | The image | replaced | replaced |
+
+Running cwrap in a subdirectory still mounts the whole repository and starts in
+that subdirectory. Outside a Git repository, the current directory is mounted.
+`cwrap status` shows the exact mounts and policy.
 
 ## Security boundary
+
+cwrap limits what an agent can reach. It does not make its output safe to run.
 
 - **The repository is writable.** The guest can change every file in it,
   including `.git/hooks`, `.git/config`, build scripts and editor tasks, which
   the host may later execute. Review changes before running anything on the host.
-- Nothing else is shared by default: no home directory, SSH keys, agent
-  configuration or host variables. The home directory, its parents and cwrap's
-  own configuration cannot be used as a workspace or mount.
-- Guest processes run as an unprivileged user without Linux capabilities, so
-  `sudo` and `apt` do not work. Put extra tools in a project image.
+- **The repository is readable, including ignored files** such as `.env`. With
+  network access, the agent can send out anything it can read. That includes
+  agent logins and forwarded variables.
 - `agent` opens the whole NAT network: the internet, your LAN, services on the
   Mac, and other containers on that network. There is no hostname allowlist.
 - SSH forwarding lets the guest use every key in the agent while it runs.
-- An agent login is stored in the home volume. With network access, the agent
-  can send out anything it can read.
+- Guest processes run as an unprivileged user without Linux capabilities, so
+  `sudo` and `apt` do not work. Put extra tools in a project image.
+- The home directory, its parents, `~/.ssh` and cwrap's own policy and state
+  directories cannot be used as a workspace or mount.
 - Policy files in a repository (`cwrap.toml`, `.cwrap.toml`, `.cwrap`) are
   ignored with a warning, because the guest could write them.
 - Do not use `container machine` for untrusted agents. It mounts your home
   directory read-write, forwards SSH and grants all capabilities.
+
+## Authentication
+
+Host logins are not copied. There are two ways to sign in:
+
+- **Log in inside the VM.** Run `cwrap run --profile agent claude` and follow the
+  prompts. The login stays in the home volume, so this is once per repository.
+- **Forward variables from the host.** Nothing is stored in the VM, and values
+  never appear in cwrap's output or argument lists.
+
+```sh
+cwrap run --env ANTHROPIC_API_KEY claude
+
+# An API gateway works the same way
+cwrap run --env ANTHROPIC_BASE_URL --env ANTHROPIC_AUTH_TOKEN claude
+```
+
+`--env` applies to one session. List the names in a profile to forward them
+every time.
 
 ## Profiles
 
@@ -74,18 +136,12 @@ capabilities = "none"                    # or "default" for Apple's normal set
 masked_paths = []
 read_only_paths = []
 
-[[profiles.work.mounts]]                 # always read-only
+[[profiles.work.mounts]]                 # a directory; always read-only
 source = "/Users/me/shared-prompts"
 target = "/opt/prompts"
 ```
 
 Policy files must belong to you and not be writable by others.
-
-## Authentication
-
-Either log in inside the guest (`cwrap run claude`; the login stays in the home
-volume), or forward a variable with `--env` or a profile. Host logins are not
-copied.
 
 ## Projects and images
 
@@ -97,10 +153,11 @@ cwrap project show
 ```
 
 Registration records the image digest, or a hash of the Containerfile and every
-file in its directory. A later change is refused until you register again. For a moved tag, run
-`container image pull --platform linux/arm64 <image>` first. The build context
-is the directory of the Containerfile: at most 64 MiB, without symlinks. Keep it
-separate from the source tree, or every edit will need a new registration.
+file in its directory. A later change is refused until you register again. For a
+moved tag, run `container image pull --platform linux/arm64 <image>` first. The
+build context is the directory of the Containerfile: at most 64 MiB, without
+symlinks. Keep it separate from the source tree, or every edit will need a new
+registration.
 
 A project image needs `/bin/sh`, `sleep`, `chmod` and `chown`, and should define
 a user with UID 1000 and home `/home/agent`; `ssh` fails without one. macOS maps
@@ -115,9 +172,9 @@ that UID to you on the repository mount.
 | `reset` | replaced | replaced |
 | `purge` | deleted | deleted |
 
-A replacement must start before the old container is deleted, so a failed build
-or rebuild leaves you where you were. Commands that would end a running session
-need `--force`. `cwrap status` shows the state and effective policy.
+None of these touch the repository. A replacement must start before the old
+container is deleted, so a failed build or rebuild leaves you where you were.
+Commands that would end a running session need `--force`.
 
 Moving a repository gives it a new identity. Remove the old one with
 `cwrap -C /old/path purge`.
@@ -133,6 +190,10 @@ Hostname allowlists, scoped credentials and a desktop viewer are not implemented
 
 ## Development
 
-`just check` runs lints and tests against a fake runtime. `just e2e` uses the
-real one. `CWRAP_CONTAINER_BIN`, `CWRAP_CONFIG_DIR` and `CWRAP_STATE_DIR`
-override the defaults. Agent versions are pinned in `image/package-lock.json`.
+```sh
+just check                               # formatting, lints, tests on a fake runtime
+just e2e                                 # tests on the real runtime
+```
+
+`CWRAP_CONTAINER_BIN`, `CWRAP_CONFIG_DIR` and `CWRAP_STATE_DIR` override the
+defaults. Agent versions are pinned in `image/package-lock.json`.
