@@ -27,11 +27,8 @@ You need an Apple Silicon Mac with macOS 26 or newer and Apple `container` 1.8.0
 or newer.
 
 ```sh
-brew install container
+brew install melonamin/formulae/cwrap    # also installs Apple container
 container system start                   # offers to install the Linux kernel
-
-mise use -g github:melonamin/cwrap       # or see "Other ways to install"
-
 cwrap image build                        # once: claude, codex and pi
 cwrap doctor                             # everything should say ok
 ```
@@ -48,7 +45,8 @@ cwrap shell                              # look around
 The container starts on first use. cwrap starts the `container` service when it
 is stopped, but never installs a kernel by itself.
 
-Shell completions are available for fish, zsh and bash:
+Homebrew installs shell completions for fish, zsh and bash. Otherwise, generate
+them:
 
 ```sh
 cwrap completions fish > ~/.config/fish/completions/cwrap.fish
@@ -56,10 +54,19 @@ cwrap completions fish > ~/.config/fish/completions/cwrap.fish
 
 ### Other ways to install
 
+These do not include Apple `container`. Install it with `brew install container`
+or from [its releases](https://github.com/apple/container/releases).
+
+With [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:melonamin/cwrap
+```
+
 mise hides releases less than 24 hours old. To install one right away, name the
 version: `mise use -g github:melonamin/cwrap@0.1.0`.
 
-Download `cwrap-macos-arm64.tar.gz` from the
+Or download `cwrap-macos-arm64.tar.gz` from the
 [latest release](https://github.com/melonamin/cwrap/releases/latest):
 
 ```sh
@@ -218,6 +225,8 @@ just e2e                                 # tests on the real runtime
 ```
 
 To release, set the version in `Cargo.toml` and push a matching `v*` tag.
+Then update the version and checksum in the
+[Homebrew formula](https://github.com/melonamin/homebrew-formulae/blob/main/Formula/cwrap.rb).
 
 `CWRAP_CONTAINER_BIN`, `CWRAP_CONFIG_DIR` and `CWRAP_STATE_DIR` override the
 defaults. Agent versions are pinned in `image/package-lock.json`.
