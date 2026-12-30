@@ -54,19 +54,23 @@ cwrap completions fish > ~/.config/fish/completions/cwrap.fish
 
 ### Other ways to install
 
-These do not include Apple `container`. Install it with `brew install container`
-or from [its releases](https://github.com/apple/container/releases).
-
-With [mise](https://mise.jdx.dev):
+[mise](https://mise.jdx.dev) can install both cwrap and Apple `container`:
 
 ```sh
-mise use -g github:melonamin/cwrap
+mise use -g container github:melonamin/cwrap
 ```
 
-mise hides releases less than 24 hours old. To install one right away, name the
-version: `mise use -g github:melonamin/cwrap@0.1.0`.
+Leave out `container` if you already have it: all copies share one service. After
+upgrading it with mise, run `container system stop` and `container system start`,
+because the service runs from the folder of the version that started it.
 
-Or download `cwrap-macos-arm64.tar.gz` from the
+mise hides releases less than 24 hours old. To install one right away, name the
+version: `github:melonamin/cwrap@0.1.0`.
+
+The remaining options need `container` from `brew install container` or
+[its releases](https://github.com/apple/container/releases).
+
+Download `cwrap-macos-arm64.tar.gz` from the
 [latest release](https://github.com/melonamin/cwrap/releases/latest):
 
 ```sh
