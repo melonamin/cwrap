@@ -23,15 +23,14 @@ cwrap run --profile agent claude --dangerously-skip-permissions
 
 ## Quick start
 
-You need an Apple Silicon Mac with macOS 26 or newer, Rust 1.89 or newer, and
-Apple `container` 1.8.0 or newer.
+You need an Apple Silicon Mac with macOS 26 or newer and Apple `container` 1.8.0
+or newer.
 
 ```sh
 brew install container
 container system start                   # offers to install the Linux kernel
 
-git clone https://github.com/melonamin/cwrap.git && cd cwrap
-cargo install --path . --locked
+mise use -g github:melonamin/cwrap       # or see "Other ways to install"
 
 cwrap image build                        # once: claude, codex and pi
 cwrap doctor                             # everything should say ok
@@ -53,6 +52,26 @@ Shell completions are available for fish, zsh and bash:
 
 ```sh
 cwrap completions fish > ~/.config/fish/completions/cwrap.fish
+```
+
+### Other ways to install
+
+Download `cwrap-macos-arm64.tar.gz` from the
+[latest release](https://github.com/melonamin/cwrap/releases/latest):
+
+```sh
+curl -fsSLO https://github.com/melonamin/cwrap/releases/latest/download/cwrap-macos-arm64.tar.gz
+tar -xzf cwrap-macos-arm64.tar.gz cwrap
+mv cwrap ~/.local/bin/                   # or any directory on your PATH
+```
+
+The binary is not notarized, so macOS may block a copy downloaded with a
+browser. `curl` and mise are not affected.
+
+Or build it with Rust 1.89 or newer:
+
+```sh
+cargo install --git https://github.com/melonamin/cwrap --locked
 ```
 
 ## What the agent can see
@@ -194,6 +213,8 @@ Hostname allowlists, scoped credentials and a desktop viewer are not implemented
 just check                               # formatting, lints, tests on a fake runtime
 just e2e                                 # tests on the real runtime
 ```
+
+To release, set the version in `Cargo.toml` and push a matching `v*` tag.
 
 `CWRAP_CONTAINER_BIN`, `CWRAP_CONFIG_DIR` and `CWRAP_STATE_DIR` override the
 defaults. Agent versions are pinned in `image/package-lock.json`.
