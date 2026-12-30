@@ -56,6 +56,9 @@ cwrap completions fish > ~/.config/fish/completions/cwrap.fish
 
 ### Other ways to install
 
+mise hides releases less than 24 hours old. To install one right away, name the
+version: `mise use -g github:melonamin/cwrap@0.1.0`.
+
 Download `cwrap-macos-arm64.tar.gz` from the
 [latest release](https://github.com/melonamin/cwrap/releases/latest):
 
