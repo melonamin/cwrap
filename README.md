@@ -197,3 +197,7 @@ just e2e                                 # tests on the real runtime
 
 `CWRAP_CONTAINER_BIN`, `CWRAP_CONFIG_DIR` and `CWRAP_STATE_DIR` override the
 defaults. Agent versions are pinned in `image/package-lock.json`.
+
+## License
+
+[MIT](LICENSE)
