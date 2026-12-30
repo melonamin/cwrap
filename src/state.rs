@@ -136,6 +136,7 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn sessions_block_exclusive_access() {
@@ -147,7 +148,13 @@ mod tests {
         drop(a);
         assert!(state.exclude_sessions().unwrap().is_none());
         drop(b);
-        assert!(state.exclude_sessions().unwrap().is_some());
+        // A child that another test is spawning holds a copy of every
+        // descriptor until it executes, so the release can be delayed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.exclude_sessions().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the lock was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
